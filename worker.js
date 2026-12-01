@@ -1284,14 +1284,19 @@ async function sha256Hex(text) {
 // Any failure of a Durable Object call is INFRASTRUCTURE: it must reach the
 // queue consumer (retry), never be reported to the user as a task failure.
 // (Errors crossing a real RPC boundary lose their class, so we tag them.)
-function guardCoordinator(coordinator) {
+export function guardCoordinator(coordinator) {
   return new Proxy(coordinator, {
     get(target, prop) {
       const value = target[prop];
       if (typeof value !== "function") return value;
       return async (...args) => {
         try {
-          return await value.apply(target, args);
+          // Durable Object RPC methods are callable remote stubs. Reading
+          // `value.apply` is itself interpreted as an RPC method invocation
+          // named "apply" on some Workers runtimes, which fails with:
+          // "The RPC receiver does not implement the method \"apply\"."
+          // Reflect.apply invokes the callable stub without property access.
+          return await Reflect.apply(value, target, args);
         } catch (error) {
           if (error && typeof error === "object") error.infrastructure = true;
           throw error;
