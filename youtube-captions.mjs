@@ -380,7 +380,7 @@ async function requestOnce(fetchImpl, url, headers, timeoutMs, label) {
 // Retries ONLY transient failures: timeouts, network errors, 500/502/503/504.
 // 429, 403, 404 and every other status are returned immediately: they will
 // not be fixed by asking again.
-async function requestWithRetry(ctx, url, headers, label) {
+export async function requestWithRetry(ctx, url, headers, label) {
   let last;
   for (let attempt = 1; attempt <= ctx.opts.maxAttempts; attempt++) {
     ctx.requests++;
@@ -439,7 +439,7 @@ function throwForStatus(res, label) {
   }
 }
 
-function makeContext(options = {}) {
+export function makeContext(options = {}) {
   const opts = { ...DEFAULTS, ...options };
   const now = options.now || Date.now;
   const startedAt = now();
