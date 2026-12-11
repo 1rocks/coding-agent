@@ -2930,7 +2930,11 @@ async function processYouTube(env, chatId, inputUrl, origin) {
         ],
         chatId,
         origin,
-        { timeoutMs: AI_LONG_TIMEOUT_MS, maxTokens: YT_CHUNK_MAX_TOKENS }
+        {
+          timeoutMs: AI_LONG_TIMEOUT_MS,
+          maxTokens: YT_CHUNK_MAX_TOKENS,
+          hostlessToolChoice: "none"
+        }
       );
 
       if (!result.answer) {
@@ -2961,7 +2965,11 @@ async function processYouTube(env, chatId, inputUrl, origin) {
       ],
       chatId,
       origin,
-      { timeoutMs: AI_LONG_TIMEOUT_MS, maxTokens: YT_FINAL_MAX_TOKENS }
+      {
+        timeoutMs: AI_LONG_TIMEOUT_MS,
+        maxTokens: YT_FINAL_MAX_TOKENS,
+        hostlessToolChoice: "none"
+      }
     );
 
     if (!finalResult.answer) {
@@ -3897,7 +3905,10 @@ async function requestAI(
         model,
         messages,
         max_tokens: maxTokens,
-        temperature: 0.2
+        temperature: 0.2,
+        ...(provider === PROVIDER_NAMES.hostless && options.hostlessToolChoice === "none"
+          ? { tool_choice: "none" }
+          : {})
       })
     },
     timeoutMs,
