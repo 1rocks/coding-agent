@@ -1,3 +1,4 @@
+import { resolveYouTubeContent } from "./youtube-transcript-providers.mjs";
 import { DurableObject } from "cloudflare:workers";
 import {
   YouTubeCaptionError,
@@ -2877,10 +2878,15 @@ async function processYouTube(env, chatId, inputUrl, origin) {
   );
 
   try {
-    // The watch page is fetched once; metadata and captions both use it.
-    const player = await fetchPlayerResponse(video.id, { timeoutMs: YOUTUBE_TIMEOUT_MS });
-    const metadata = getYouTubeMetadata(video.id, player);
-    const transcript = await getYouTubeTranscript(video.id, player);
+    // Resolve transcript through Supadata first, with direct YouTube fallback.
+    const { metadata, transcript } = await resolveYouTubeContent(
+      video.id,
+      env,
+      {
+        timeoutMs: YOUTUBE_TIMEOUT_MS,
+        maxVideoSeconds: YT_MAX_VIDEO_SECONDS
+      }
+    );
 
     if (!transcript.text.trim()) {
       throw new Error("YouTube returned an empty transcript.");
