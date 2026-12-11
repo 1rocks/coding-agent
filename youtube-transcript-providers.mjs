@@ -1,6 +1,3 @@
-Is that the mjs file because first lines feels weird 
-
-============================================================
 // LOKI - YouTube transcript providers (Cloudflare Workers compatible)
 //
 // Why this exists
