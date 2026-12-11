@@ -3470,7 +3470,8 @@ async function callAI(env, messages, chatId, origin, options = {}) {
             model,
             messages,
             {},
-            options
+            options,
+            route.name
           );
 
           if (!result.answer) {
@@ -3580,7 +3581,8 @@ async function callAI(env, messages, chatId, origin, options = {}) {
               "X-OpenRouter-Title": "LOKI Coding Agent"
             }
           : {},
-        options
+        options,
+        PROVIDER_NAMES.openrouter
       );
 
       if (result.answer) {
@@ -3870,7 +3872,8 @@ async function requestAI(
   model,
   messages,
   extraHeaders = {},
-  options = {}
+  options = {},
+  provider = "AI provider"
 ) {
   const base = baseUrl.replace(/\/+$/, "");
 
@@ -3916,11 +3919,46 @@ async function requestAI(
     throw error;
   }
 
+  const choice = data?.choices?.[0];
+  const message = choice?.message;
+  const answer = message?.content;
+  const diagnosticKeys = value =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.keys(value).filter(key => /^[A-Za-z0-9_.-]{1,64}$/.test(key)).slice(0, 20)
+      : [];
+  const safeDiagnosticValue = value =>
+    typeof value === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(value)
+      ? value
+      : null;
+  const logResponseDiagnostic = () => log("ai_response_unusable", {
+    provider,
+    httpStatus: response.status,
+    contentType: response.headers.get("content-type"),
+    bodyType: data === null ? "null" : Array.isArray(data) ? "array" : typeof data,
+    bodyKeys: diagnosticKeys(data),
+    choicesType: Array.isArray(data?.choices) ? "array" : typeof data?.choices,
+    choicesLength: Array.isArray(data?.choices) ? data.choices.length : null,
+    firstChoiceKeys: diagnosticKeys(choice),
+    finishReason: safeDiagnosticValue(choice?.finish_reason),
+    messageType: message === null ? "null" : Array.isArray(message) ? "array" : typeof message,
+    messageKeys: diagnosticKeys(message),
+    contentTypeInMessage:
+      answer === null ? "null" : Array.isArray(answer) ? "array" : typeof answer,
+    contentLength:
+      typeof answer === "string" || Array.isArray(answer) ? answer.length : null,
+    providerErrorKeys: diagnosticKeys(data?.error),
+    providerErrorType: safeDiagnosticValue(data?.error?.type),
+    providerErrorCode: safeDiagnosticValue(data?.error?.code),
+    providerErrorMessageLength:
+      typeof data?.error?.message === "string" ? data.error.message.length : null
+  });
+
   if (!response.ok) {
+    logResponseDiagnostic();
     const error = new Error(
       `HTTP ${response.status}: ${String(
-        data.error?.message ||
-        data.message ||
+        data?.error?.message ||
+        data?.message ||
         "Unknown provider error"
       ).slice(0, 500)}`
     );
@@ -3929,9 +3967,8 @@ async function requestAI(
     throw error;
   }
 
-  const answer = data.choices?.[0]?.message?.content;
-
   if (typeof answer !== "string" || !answer.trim()) {
+    logResponseDiagnostic();
     const error = new Error("AI provider returned no usable text.");
     error.status = response.status;
     error.category = "invalid_response";
