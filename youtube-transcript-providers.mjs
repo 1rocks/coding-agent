@@ -499,4 +499,4 @@ export async function resolveYouTubeContent(videoId, env, options = {}) {
   }
   return { metadata, transcript, route, metadataSource, attempts };
 }
-The
+
