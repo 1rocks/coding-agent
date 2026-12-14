@@ -1616,20 +1616,17 @@ async function handleTelegramUpdate(env, update, origin) {
     return new Response("OK");
   }
 
-  if (!hasAIProvider(env)) {
-    await sendTelegram(env, chatId, "âŒ No AI provider is configured.");
-    return new Response("OK");
-  }
-
-  // /omni never falls back to OpenRouter. Say so before any GitHub work starts.
-  if (
-    !omniRouteConfigured(env) &&
-    (await loadProviderMode(env, chatId)) === PROVIDER_MODE.OMNI
-  ) {
+  // /coding has its own dedicated Hostless OmniRoute route. It ignores the
+  // chat-wide /omni or /auto setting and never uses the shared provider list.
+  if (!env.OMNIROUTE_BASE_URL || !env.OMNIROUTE_API_KEY) {
+    const missing = [
+      !env.OMNIROUTE_BASE_URL && "OMNIROUTE_BASE_URL",
+      !env.OMNIROUTE_API_KEY && "OMNIROUTE_API_KEY"
+    ].filter(Boolean).join(" and ");
     await sendTelegram(
       env,
       chatId,
-      "\u274C OmniRoute mode (/omni) is on, but no OmniRoute endpoint is configured. The request was NOT sent to any other provider. Send /auto to allow fallback."
+      `❌ The dedicated /coding route is not configured: ${missing} is missing. Configure the Hostless OmniRoute endpoint and key. No other provider will be used.`
     );
     return new Response("OK");
   }
