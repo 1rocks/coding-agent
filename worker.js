@@ -90,6 +90,13 @@ const GITHUB_TIMEOUT_MS = 15000;
 const TELEGRAM_TIMEOUT_MS = 8000;
 const YOUTUBE_TIMEOUT_MS = 20000;
 
+// Telegram photos in normal chat
+const AI_VISION_TIMEOUT_MS = 60000;            // image analysis is slower than text chat
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;       // downloaded size; base64 adds about a third
+const DEFAULT_IMAGE_PROMPT = "Describe this image.";
+// message fields that get an "unsupported attachment" reply (service messages stay ignored)
+const UNSUPPORTED_ATTACHMENTS = ["document", "video", "video_note", "voice", "audio", "animation", "sticker"];
+
 // Output token limits per task type
 const CHAT_MAX_TOKENS = 4000;
 const CODING_MAX_TOKENS = 16000;   // minimum output budget for coding proposals
@@ -1496,7 +1503,11 @@ async function handleTelegramUpdate(env, update, origin) {
 
   const message = update.message;
 
-  if (!message?.text || !message.from || !message.chat) {
+  const hasPhoto = Array.isArray(message?.photo) && message.photo.length > 0;
+  const hasAttachment = !message?.text && !hasPhoto &&
+    UNSUPPORTED_ATTACHMENTS.some(field => message?.[field]);
+
+  if (!(message?.text || hasPhoto || hasAttachment) || !message.from || !message.chat) {
     return new Response("OK");
   }
 
@@ -1505,14 +1516,45 @@ async function handleTelegramUpdate(env, update, origin) {
   }
 
   const chatId = message.chat.id;
-  const text = message.text.trim();
+  const text = String((hasPhoto ? message.caption : message.text) || "").trim();
 
-  if (!text) return new Response("OK");
+  if (!text && !hasPhoto && !hasAttachment) return new Response("OK");
 
   // From here on the user must receive a reply (delivered or durably queued).
   if (env.__run) await env.__run.expectReply();
 
+  if (hasAttachment) {
+    await sendTelegram(
+      env,
+      chatId,
+      "I can't read that kind of attachment yet. In normal chat I can analyze pictures sent as a Telegram Photo (not as a File)."
+    );
+    return new Response("OK");
+  }
+
   const command = parseCommand(text);
+
+  // Images belong to normal chat only: they never reach a command handler or
+  // Coding Mode, and none of them changes the mode.
+  if (hasPhoto) {
+    if (command.name) {
+      await sendTelegram(
+        env,
+        chatId,
+        "Photos can't be used with commands. Send the photo again in normal chat, with a plain caption or none."
+      );
+      return new Response("OK");
+    }
+    if ((await getChatMode(env, modeScope(message))) === "coding") {
+      await sendTelegram(
+        env,
+        chatId,
+        "Photos are only supported in normal chat. Send /chat (or /done), then send the photo again."
+      );
+      return new Response("OK");
+    }
+    return await handleChat(env, chatId, text || DEFAULT_IMAGE_PROMPT, selectLargestPhoto(message.photo));
+  }
 
   if (["start", "help"].includes(command.name)) {
     await sendTelegram(
@@ -3807,13 +3849,142 @@ function formatTimestamp(seconds) {
 // CHAT
 // ============================================================
 
-async function handleChat(env, chatId, text) {
+// Telegram sends several sizes of one photo: take the highest resolution.
+function selectLargestPhoto(sizes) {
+  const area = p => (Number(p?.width) || 0) * (Number(p?.height) || 0);
+  return [...sizes].sort((a, b) =>
+    area(b) - area(a) || (Number(b?.file_size) || 0) - (Number(a?.file_size) || 0)
+  )[0];
+}
+
+// Its message is safe to show to the user: it never holds a URL or the token.
+class TelegramImageError extends Error {}
+
+function imageTooLargeError() {
+  return new TelegramImageError(
+    `This image is too large. The limit is ${MAX_IMAGE_BYTES / (1024 * 1024)} MB; send a smaller or compressed photo.`
+  );
+}
+
+// The type comes from the file's own bytes: Telegram's download header is
+// often a generic application/octet-stream.
+function sniffImageType(b) {
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "image/png";
+  if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) return "image/gif";
+  if (
+    b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+    b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50
+  ) return "image/webp";
+  return null;
+}
+
+// Encoded in chunks (a multiple of 3 bytes, so the pieces concatenate into
+// valid base64) to avoid argument limits and an extra full-size binary string.
+function bytesToBase64(bytes) {
+  const step = 3 * 8192;
+  const parts = [];
+  for (let i = 0; i < bytes.length; i += step) {
+    parts.push(btoa(String.fromCharCode.apply(null, bytes.subarray(i, i + step))));
+  }
+  return parts.join("");
+}
+
+// Streams the body and stops as soon as it passes the limit, whatever the
+// declared size says.
+async function readLimitedBody(response) {
+  if (Number(response.headers.get("content-length")) > MAX_IMAGE_BYTES) throw imageTooLargeError();
+  const reader = response.body?.getReader();
+  if (!reader) return new Uint8Array(0);
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_IMAGE_BYTES) {
+      await reader.cancel();
+      throw imageTooLargeError();
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+// getFile -> download -> data URL. Both URLs contain the bot token, so the
+// original fetch errors are never passed on or logged.
+async function downloadTelegramImage(env, photo) {
+  if (!env.TELEGRAM_BOT_TOKEN) throw new TelegramImageError("TELEGRAM_BOT_TOKEN is not configured.");
+  if (!photo?.file_id) throw new TelegramImageError("Telegram did not provide a file id for this photo.");
+  if (photo.file_size > MAX_IMAGE_BYTES) throw imageTooLargeError();
+
+  let info;
+  try {
+    const { response, text } = await fetchTextWithTimeout(
+      `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/getFile`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file_id: photo.file_id })
+      },
+      TELEGRAM_TIMEOUT_MS,
+      "Telegram getFile"
+    );
+    const data = JSON.parse(text);
+    if (response.ok && data?.ok) info = data.result;
+  } catch {
+    // reported below without the original error
+  }
+  if (typeof info?.file_path !== "string" || !info.file_path) {
+    throw new TelegramImageError("Telegram could not provide the image file. Please send the photo again.");
+  }
+  if (info.file_size > MAX_IMAGE_BYTES) throw imageTooLargeError();
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TELEGRAM_TIMEOUT_MS * 2);
+  let bytes;
+  try {
+    const response = await fetch(
+      `https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${info.file_path}`,
+      { signal: controller.signal }
+    );
+    if (!response.ok) {
+      throw new TelegramImageError(`Telegram image download failed (HTTP ${response.status}). Please try again.`);
+    }
+    bytes = await readLimitedBody(response);
+  } catch (error) {
+    if (error instanceof TelegramImageError) throw error;
+    throw new TelegramImageError(
+      controller.signal.aborted
+        ? "Telegram image download timed out. Please try again."
+        : "Telegram image download failed. Please try again."
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const mimeType = sniffImageType(bytes);
+  if (!mimeType) {
+    throw new TelegramImageError("The downloaded file is empty or not a supported image (JPEG, PNG, WebP or GIF).");
+  }
+  log("telegram_image_downloaded", { bytes: bytes.length, mimeType });
+  return `data:${mimeType};base64,${bytesToBase64(bytes)}`;
+}
+
+async function handleChat(env, chatId, text, photo = null) {
   if (!hasAIProvider(env)) {
     await sendTelegram(env, chatId, "âŒ No AI provider configured.");
     return new Response("OK");
   }
 
   const chatActionId = `chat:${env.__run?.updateId ?? "direct"}`;
+  let stopTyping = () => {};
   try {
     if ((await ledgerBegin(env, chatActionId)).completed) return new Response("OK");
     const key = `chat:${chatId}`;
@@ -3826,6 +3997,17 @@ async function handleChat(env, chatId, text) {
       history = Array.isArray(parsedHistory) ? parsedHistory : [];
     }
 
+    // Downloaded after the ledger check, so a redelivered update that already
+    // has its reply never downloads the image again.
+    let userContent = text;
+    if (photo) {
+      stopTyping = startTyping(env, chatId);
+      userContent = [
+        { type: "text", text },
+        { type: "image_url", image_url: { url: await downloadTelegramImage(env, photo) } }
+      ];
+    }
+
     const messages = [
       {
         role: "system",
@@ -3835,30 +4017,45 @@ async function handleChat(env, chatId, text) {
       ...history,
       {
         role: "user",
-        content: text
+        content: userContent
       }
     ];
+
+    // Images go only to models explicitly configured as vision-capable.
+    // There is no fallback to the text models (see callAI).
+    const visionModels = photo
+      ? {
+          hostless: String(env.OMNIROUTE_VISION_MODEL || "").trim(),
+          render: String(env.BACKUP_OMNIROUTE_VISION_MODEL || "").trim()
+        }
+      : null;
 
     const result = await callAI(
       env,
       messages,
       chatId,
       "",
-      { timeoutMs: AI_TIMEOUT_MS, maxTokens: CHAT_MAX_TOKENS }
+      {
+        timeoutMs: photo ? AI_VISION_TIMEOUT_MS : AI_TIMEOUT_MS,
+        maxTokens: CHAT_MAX_TOKENS,
+        ...(visionModels ? { visionModels } : {})
+      }
     );
 
     if (!result.answer) {
       await sendTelegram(
         env,
         chatId,
-        aiNoAnswerHeadline(result, "âš ï¸ AI providers did not return a response.") +
-        (result.error ? "\n\n" + result.error : "")
+        aiNoAnswerHeadline(result, photo ? "\u26A0\uFE0F I could not analyze the image." : "âš ï¸ AI providers did not return a response.") +
+        (result.error ? "\n\n" + result.error : "") +
+        (photo ? "\n\nCheck that the model or combo used for images accepts image input (vision)." : "")
       );
       return new Response("OK");
     }
 
+    // History stays text only: image data is never stored.
     history.push(
-      { role: "user", content: text },
+      { role: "user", content: photo ? `[Photo] ${text}` : text },
       { role: "assistant", content: result.answer }
     );
 
@@ -3879,8 +4076,11 @@ async function handleChat(env, chatId, text) {
     await sendTelegram(
       env,
       chatId,
+      error instanceof TelegramImageError ? "\u26A0\uFE0F " + error.message :
       "âš ï¸ Chat failed:\n" + errorMessage(error)
     );
+  } finally {
+    stopTyping();
   }
 
   return new Response("OK");
@@ -4035,18 +4235,21 @@ async function callAI(env, messages, chatId, origin, options = {}) {
   const mode = await loadProviderMode(env, chatId);
   const forcedOmni = mode === PROVIDER_MODE.OMNI;
 
+  // Set for image requests only: the explicitly configured vision models.
+  const vision = options.visionModels || null;
+
   const routes = [
     {
       name: PROVIDER_NAMES.hostless,
       baseUrl: env.OMNIROUTE_BASE_URL,
       apiKey: env.OMNIROUTE_API_KEY,
-      models: getOmniRouteModels(env)
+      models: vision ? [vision.hostless].filter(Boolean) : getOmniRouteModels(env)
     },
     {
       name: PROVIDER_NAMES.render,
       baseUrl: env.BACKUP_OMNIROUTE_BASE_URL,
       apiKey: env.BACKUP_OMNIROUTE_API_KEY,
-      models: getBackupOmniRouteModels(env)
+      models: vision ? [vision.render].filter(Boolean) : getBackupOmniRouteModels(env)
     }
   ];
 
@@ -4077,7 +4280,8 @@ async function callAI(env, messages, chatId, origin, options = {}) {
     return { ...extra, mode, forcedOmni, attempts: attemptLog };
   };
 
-  const openRouterAllowed = !forcedOmni && Boolean(env.OPENROUTER_API_KEY);
+  // OpenRouter Free may pick a text-only model, so it never receives images.
+  const openRouterAllowed = !forcedOmni && !vision && Boolean(env.OPENROUTER_API_KEY);
 
   // The next provider that will actually be tried after routes[index], and
   // the unconfigured providers that will be skipped on the way there. The
@@ -4085,7 +4289,7 @@ async function callAI(env, messages, chatId, origin, options = {}) {
   const destinationAfter = (index) => {
     const skipped = [];
     for (let i = index + 1; i < routes.length; i++) {
-      if (routes[i].baseUrl && routes[i].apiKey) return { name: routes[i].name, skipped };
+      if (routes[i].baseUrl && routes[i].apiKey && (!vision || routes[i].models.length)) return { name: routes[i].name, skipped };
       skipped.push(routes[i].name);
     }
     if (openRouterAllowed) return { name: PROVIDER_NAMES.openrouter, skipped };
@@ -4111,6 +4315,15 @@ async function callAI(env, messages, chatId, origin, options = {}) {
       });
       notConfigured.push(route.name);
       errors.push(`${route.name}: not configured (${missing} missing), skipped.`);
+      continue;
+    }
+
+    if (vision && !route.models.length) {
+      record({
+        provider: route.name, model: null, urlConfigured, keyConfigured,
+        attempt: 0, httpStatus: null, category: "not_configured", skipped: true
+      });
+      errors.push(`${route.name}: no vision model configured, skipped.`);
       continue;
     }
 
@@ -4207,6 +4420,26 @@ async function callAI(env, messages, chatId, origin, options = {}) {
         });
       }
     }
+  }
+
+  // Images stop here in every mode: never hand them to a model that was not
+  // configured for vision.
+  if (vision) {
+    const missing = [
+      !vision.hostless && "OMNIROUTE_VISION_MODEL (Hostless)",
+      !vision.render && "BACKUP_OMNIROUTE_VISION_MODEL (Render fallback)"
+    ].filter(Boolean);
+    const message = [
+      "The image was not processed. It was not sent to any text model or to OpenRouter.",
+      ...errors.slice(-4),
+      missing.length ? `Not set: ${missing.join(", ")}.` : ""
+    ].filter(Boolean).join("\n");
+    return finish(false, {
+      answer: null,
+      provider: null,
+      model: null,
+      error: redactSecrets(message, env).slice(0, 1500)
+    });
   }
 
   // /omni: OmniRoute only. OpenRouter is never contacted, and the request is
@@ -4623,7 +4856,7 @@ async function requestAI(
         data?.error?.message ||
         data?.message ||
         "Unknown provider error"
-      ).slice(0, 500)}`
+      ).replace(/data:image\/[^"'\s]+|[A-Za-z0-9+\/=]{200,}/g, "[data omitted]").slice(0, 500)}`
     );
     error.status = response.status;
     error.category = response.status >= 500 ? "server_error" : "http_error";
