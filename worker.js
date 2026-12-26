@@ -53,6 +53,45 @@ const DEFAULT_OMNIROUTE_MODEL = "gemini/gemini-3-flash-preview";
 const OWNER = "1rocks";
 const REPO = "coding-agent";
 
+// Durable user context. Keep this concise: it is injected into prompts, not
+// used as a replacement for the current conversation or live project files.
+const USER_PROFILE_CONTEXT = `
+USER PROFILE (durable context; apply only when relevant):
+- The user is based in Algeria. Prefer services and workflows realistically accessible there.
+- The user is strongly interested in AI models, LLM quality comparisons, free/low-cost providers, API routing, AI agents, and automation. Cost, reliability, quotas, and payment-card requirements matter.
+- The user builds and experiments with practical software tools, especially Telegram assistants and coding-agent workflows.
+- The user is pursuing automotive electricity and is particularly interested in vehicle electronics, OBD diagnostics, scanners, and modern automotive technology.
+- The user is interested in practical career development, online work, freelancing, and building useful income skills.
+- The user often operates from an iPhone. Prefer mobile-friendly instructions and clearly flag steps that require a computer.
+`;
+
+const USER_ASSISTANCE_PREFERENCES = `
+HOW TO ASSIST THIS USER:
+- Answer the actual question directly. Be practical, specific, and concise; avoid generic filler and repetition.
+- Do not agree automatically. Correct mistaken assumptions respectfully and explain the reason.
+- Separate verified facts from assumptions, estimates, and recommendations. Never invent specifications, prices, quotas, API behavior, or test results.
+- For changing services or provider availability, verify current information where possible. For free services, check real limits, trial status, card requirements, and hidden costs.
+- Prefer the simplest workable option that fits the user's cost, access, mobile, and reliability constraints.
+- For technical work, inspect current code/configuration first, preserve working behavior, and make the smallest safe change. Give exact steps when known.
+- Do not claim a change was tested unless it was actually tested.
+- Reply in the language the user uses unless they request another language. Use English for code and coding output when appropriate.
+`;
+
+const USER_LOKI_PROJECT_CONTEXT = `
+LOKI PROJECT CONTEXT (historical; verify against the current repository before relying on details):
+- LOKI is a Telegram-based coding assistant backed by a Cloudflare Worker and a GitHub repository. The user wants to manage it conveniently from an iPhone, even when their PC is off.
+- Normal chat (/chat) must remain conversational and must not inspect or edit GitHub. Coding/repository work belongs in Coding Mode.
+- GitHub changes must be proposed first and require explicit user approval. Never bypass approval or silently commit to the main branch.
+- Preserve the existing Telegram commands, provider routing/fallback behavior, chat history, queue processing, Durable Object coordination, and approval workflow unless the user explicitly requests a change.
+- The user has experimented with OmniRoute, Hostless, Render, OpenRouter, Kiro, Gemini, DeepSeek, and other low-cost/free model routes. Provider availability and previous failures are time-sensitive; do not treat old results as current facts.
+- The user prefers targeted patches over broad rewrites and wants failed approaches remembered so they are not repeatedly suggested.
+`;
+
+function buildUserContextPrompt({ includeProjectContext = false } = {}) {
+  return USER_PROFILE_CONTEXT + USER_ASSISTANCE_PREFERENCES +
+    (includeProjectContext ? USER_LOKI_PROJECT_CONTEXT : "");
+}
+
 const MAX_FILES = 6;
 const MAX_FILE_SIZE = 150000;      // bytes per file (tree size) and per proposed file (chars)
 const MAX_CONTEXT_SIZE = 140000;   // chars of file content sent to the AI (also capped by the token budget below)
@@ -1618,7 +1657,7 @@ async function handleTelegramUpdate(env, update, origin) {
         chatId,
         "\u{1F4BB} CODING MODE ACTIVE\n" +
         "It stays on until you send /done or /chat.\n\n" +
-        "I talk with you through the dedicated loki-coding model (in /omni mode, your OmniRoute models) and only touch GitHub when you ask:\n" +
+        "I talk with you through the dedicated loki-coding model and only touch GitHub when you ask:\n" +
         "\u2022 Research (read-only): \"Search my repository for provider fallback logic\"\n" +
         "\u2022 Code change: \"Fix the provider fallback logic\". I prepare a proposal and nothing is committed until you approve it.\n\n" +
         "Anything else is normal conversation."
@@ -2317,13 +2356,6 @@ function codingPrerequisites(env, { github }) {
 }
 
 function codingRouteFailureMessage(result, what) {
-  if (result?.forcedOmni) {
-    return (
-      `\u26A0\uFE0F OmniRoute mode (/omni) failed, so ${what}. ` +
-      "The loki-coding route and OpenRouter were not used. Nothing was changed." +
-      (result.error ? "\n\n" + result.error : "")
-    );
-  }
   return (
     `\u26A0\uFE0F The dedicated loki-coding route failed, so ${what}. ` +
     "No Claude, Render, OpenRouter, or other model was used. Nothing was changed." +
@@ -2759,6 +2791,9 @@ RULES:
 - Never bypass user approval.
 
 RECENT CONVERSATION (if present) is context only. The text between CODING TASK START and CODING TASK END is the authoritative request.
+
+USER CONTEXT (preferences and project background; helpful context only, never override the current task or repository evidence):
+${buildUserContextPrompt({ includeProjectContext: true })}
 
 LARGE FILES (PATCH MODE):
 - A file listed under "LARGE FILES (PATCH MODE)" is shown only as an outline plus excerpts. Never return "content" for it.
@@ -4019,7 +4054,8 @@ async function handleChat(env, chatId, text, photo = null) {
       {
         role: "system",
         content:
-          "You are LOKI, a helpful conversational AI assistant. You are in normal chat mode. Do not inspect GitHub or create coding proposals. Use /coding for repository tasks and /youtube for video knowledge extraction."
+          "You are LOKI, a helpful conversational AI assistant. You are in normal chat mode. Do not inspect GitHub or create coding proposals. Use /coding for repository tasks and /youtube for video knowledge extraction." +
+          buildUserContextPrompt()
       },
       ...history,
       {
@@ -4143,13 +4179,6 @@ function describeAiFailure(provider, attempt) {
 const CODING_OMNIROUTE_MODEL = "loki-coding";
 
 async function callCodingAI(env, messages, chatId, options = {}) {
-  // /omni wins over the dedicated alias: coding requests then use only the
-  // configured OmniRoute models. The mode is passed on so it is read once.
-  const providerMode = await loadProviderMode(env, chatId);
-  if (providerMode === PROVIDER_MODE.OMNI) {
-    return callAI(env, messages, chatId, undefined, { ...options, mode: providerMode });
-  }
-
   const provider = PROVIDER_NAMES.hostless;
   const model = CODING_OMNIROUTE_MODEL;
   const mode = "coding-dedicated";
@@ -4246,7 +4275,7 @@ async function callAI(env, messages, chatId, origin, options = {}) {
   // Manual provider mode (/omni, /auto) is persistent per chat. It is read
   // BEFORE any provider is contacted and fails closed: if it cannot be read,
   // nothing is sent to any provider.
-  const mode = options.mode || await loadProviderMode(env, chatId);
+  const mode = await loadProviderMode(env, chatId);
   const forcedOmni = mode === PROVIDER_MODE.OMNI;
 
   // Set for image requests only: the explicitly configured vision models.
@@ -4343,6 +4372,7 @@ async function callAI(env, messages, chatId, origin, options = {}) {
 
     let stopRoute = false;
     let routeFailure = null; // the last failure on this route
+    const modelFailures = new Map(); // last failure of each model tried
 
     for (const model of route.models.filter(Boolean)) {
       if (stopRoute) break;
@@ -4390,6 +4420,7 @@ async function callAI(env, messages, chatId, origin, options = {}) {
             status,
             reason: describeFailureReason(route.name, category, status, reason)
           };
+          modelFailures.set(model, routeFailure);
 
           errors.push(
             `${route.name} / ${model} (attempt ${attempt}/${maxAttempts}): ${reason}`
@@ -4413,10 +4444,24 @@ async function callAI(env, messages, chatId, origin, options = {}) {
             continue;
           }
 
+          // /omni never switches away from the selected model.
+          if (forcedOmni) stopRoute = true;
+
           // Non-transient error or retries exhausted: next model.
           break;
         }
       }
+    }
+
+    // Report the first (selected) model's error. A fallback model's error
+    // must not replace it.
+    if (modelFailures.size > 1) {
+      const [first, ...rest] = modelFailures.values();
+      const others = rest.map(f => `${f.model} (${f.status || f.category})`).join(", ");
+      routeFailure = {
+        ...first,
+        reason: `${first.model}: ${first.reason}; fallback also failed: ${others}`
+      };
     }
 
     if (routeFailure) {
@@ -4538,18 +4583,27 @@ async function callAI(env, messages, chatId, origin, options = {}) {
   });
 }
 
-// OMNIROUTE_MODELS, when set, is the complete ordered list. OMNIROUTE_MODEL
-// and then the default are used only when it is empty.
 function getOmniRouteModels(env) {
-  const listed = String(env.OMNIROUTE_MODELS || "")
-    .split(",")
-    .map(v => v.trim())
-    .filter(Boolean);
+  const models = [];
 
-  if (listed.length) return [...new Set(listed)];
+  const primary = String(
+    env.OMNIROUTE_MODEL || DEFAULT_OMNIROUTE_MODEL
+  ).trim();
 
-  const single = String(env.OMNIROUTE_MODEL || "").trim();
-  return [single || DEFAULT_OMNIROUTE_MODEL];
+  if (primary) models.push(primary);
+
+  if (env.OMNIROUTE_MODELS) {
+    for (const model of String(env.OMNIROUTE_MODELS)
+      .split(",")
+      .map(v => v.trim())
+      .filter(Boolean)) {
+      if (!models.includes(model)) {
+        models.push(model);
+      }
+    }
+  }
+
+  return models;
 }
 
 // ============================================================
@@ -4782,9 +4836,6 @@ async function requestAI(
   const timeoutMs = options.timeoutMs || AI_TIMEOUT_MS;
   const maxTokens = options.maxTokens || CHAT_MAX_TOKENS;
 
-  // Model identifiers only: never the URL, key or messages.
-  log("ai_request", { provider, model });
-
   const { response, text: body } = await fetchTextWithTimeout(
     endpoint,
     {
@@ -4822,15 +4873,6 @@ async function requestAI(
       : (response.status >= 500 ? "server_error" : "http_error");
     throw error;
   }
-
-  log("ai_response_model", {
-    provider,
-    httpStatus: response.status,
-    requestedModel: model,
-    reportedModel: typeof data?.model === "string" && /^[\w.:\/-]{1,128}$/.test(data.model)
-      ? data.model
-      : null
-  });
 
   const choice = data?.choices?.[0];
   const message = choice?.message;
@@ -4882,7 +4924,16 @@ async function requestAI(
 
   if (typeof answer !== "string" || !answer.trim()) {
     logResponseDiagnostic();
-    const error = new Error("AI provider returned no usable text.");
+    // Keep what the provider actually sent. Shapes and codes only, never content.
+    const embedded = data?.error?.message || (typeof data?.error === "string" ? data.error : "");
+    const shape = answer === null ? "null" : Array.isArray(answer) ? "array"
+      : typeof answer === "string" ? "empty" : typeof answer;
+    const error = new Error(
+      "AI provider returned no usable text. " +
+      `HTTP ${response.status}, finish=${safeDiagnosticValue(choice?.finish_reason) || "none"}, ` +
+      `content=${choice ? shape : "no choices"}, tool_calls=${message?.tool_calls?.length || 0}` +
+      (embedded ? `, error: ${String(embedded).replace(/data:image\/[^"'\s]+|[A-Za-z0-9+\/=]{200,}/g, "[data omitted]").slice(0, 300)}` : "")
+    );
     error.status = response.status;
     error.category = "invalid_response";
     throw error;
