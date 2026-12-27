@@ -4280,6 +4280,96 @@ function classifyCodingFailure(error, model) {
     "Hostless OmniRoute or the provider rejected the request.");
 }
 
+// ------------------------------------------------------------
+// /omni FAILURE DIAGNOSTICS
+//
+// /omni used to report every failure as "Hostless OmniRoute returned a server
+// error (HTTP 502): AI provider returned invalid JSON. HTTP 502" because
+// callAI() only looked at error.status. The diagnostics already exist:
+// requestAI() attaches the response facts (error.upstream: status, bodyKind,
+// contentType, sanitized excerpt/upstreamMessage) and classifyCodingFailure()
+// turns them into kind + origin + a Telegram-safe reason + a retry decision.
+// /omni reuses exactly that code - it adds no second classifier - and adds the
+// machine-readable fields the Cloudflare log needs.
+// ------------------------------------------------------------
+
+// Machine-readable origin of a classified failure. Derived from the existing
+// classifier's `kind`, so the two can never disagree.
+const OMNI_ORIGIN = Object.freeze({
+  timeout: "gateway",              // Hostless never answered
+  network: "network",              // connection failed before any response
+  configuration: "config",         // Worker-side setting is wrong
+  missing_provider_keys: "config", // no provider key/account behind the alias
+  no_eligible_target: "config",    // alias routing skipped every target
+  model_configuration: "config",   // alias/combo rejected
+  gateway_auth: "gateway",         // OMNIROUTE_API_KEY rejected by Hostless
+  provider_auth: "upstream",       // a provider behind the combo rejected creds
+  gateway_busy: "gateway",
+  gateway_error: "gateway",        // error without an API body: Hostless/proxy
+  upstream_error: "upstream",      // structured error from a provider
+  rate_limit: "upstream",
+  invalid_response: "model_response",
+  request_rejected: "request"
+});
+
+// The exact set of structured fields written to the Cloudflare log for /omni.
+// Never contains URLs, keys, prompts or model text (see sanitizeUpstreamExcerpt).
+function omniLogFields(diagnostics = {}) {
+  return {
+    origin: diagnostics.origin ?? null,
+    subtype: diagnostics.subtype ?? null,
+    bodyKind: diagnostics.bodyKind ?? null,
+    contentType: diagnostics.contentType ?? null,
+    upstreamMessage: diagnostics.upstreamMessage ?? null,
+    excerpt: diagnostics.excerpt ?? null,
+    httpStatus: diagnostics.httpStatus ?? null,
+    retryable: Boolean(diagnostics.retryable)
+  };
+}
+
+// One failed /omni attempt, described with the shared diagnostics.
+function describeOmniFailure(error, model, env) {
+  const failure = classifyCodingFailure(error, model);
+  const up = error?.upstream || null;
+  const apiKey = env?.OMNIROUTE_API_KEY;
+  const httpStatus = Number.isFinite(up?.status)
+    ? up.status
+    : (Number.isFinite(error?.status) ? error.status : null);
+
+  // The shared reason names CODING_OMNIROUTE_MODEL, which is the wrong env
+  // var for /omni. Only the label is adapted; the classification is reused.
+  const reason = String(failure.reason).replace(/\bCODING_OMNIROUTE_MODEL\b/g, "OMNIROUTE_MODEL");
+
+  const diagnostics = {
+    origin: OMNI_ORIGIN[failure.kind] || "gateway",
+    subtype: failure.kind,
+    originLabel: failure.origin,
+    httpStatus,
+    bodyKind: up?.bodyKind || null,
+    contentType: up?.contentType || null,
+    retryable: Boolean(failure.retry),
+    retryAfter: Number(up?.retryAfter) || 0,
+    upstreamMessage: up?.upstreamMessage ? sanitizeUpstreamExcerpt(up.upstreamMessage, apiKey) : null,
+    excerpt: up?.excerpt ? sanitizeUpstreamExcerpt(up.excerpt, apiKey) : null
+  };
+
+  // Telegram-safe one-liner: the classifier's fixed wording plus the response
+  // facts. Upstream response text stays in the Worker log only.
+  const facts = [
+    httpStatus ? `HTTP ${httpStatus}` : null,
+    diagnostics.contentType,
+    diagnostics.bodyKind ? `${diagnostics.bodyKind} body` : null,
+    diagnostics.subtype
+  ].filter(Boolean).join(", ");
+
+  return {
+    ...diagnostics,
+    // Used by the retry decision and by the final failure report.
+    kind: failure.kind,
+    reason: `${failure.origin} \u2014 ${reason}${facts ? ` [${facts}]` : ""}`
+  };
+}
+
 async function callCodingAI(env, messages, chatId, options = {}) {
   const provider = PROVIDER_NAMES.hostless;
   const model = codingModel(env);
@@ -4412,6 +4502,11 @@ async function callAI(env, messages, chatId, origin, options = {}) {
   const mode = await loadProviderMode(env, chatId);
   const forcedOmni = mode === PROVIDER_MODE.OMNI;
 
+  // /omni only: one reference per call so the per-attempt log lines, the
+  // requestAI() logs and the Telegram answer can be matched. Nothing sensitive
+  // is derived from it, and it is null in every other mode.
+  const omniRef = forcedOmni ? crypto.randomUUID().slice(0, 8) : null;
+
   // Set for image requests only: the explicitly configured vision models.
   const vision = options.visionModels || null;
 
@@ -4521,7 +4616,9 @@ async function callAI(env, messages, chatId, origin, options = {}) {
             model,
             messages,
             {},
-            options,
+            // /omni adds only the log reference. The request payload, model
+            // alias and headers are exactly what they were before.
+            omniRef ? { ...options, diagnosticRef: omniRef } : options,
             route.name
           );
 
@@ -4543,22 +4640,55 @@ async function callAI(env, messages, chatId, origin, options = {}) {
           const reason = redactSecrets(errorMessage(error), env);
           const { category, status } = classifyAiError(error);
 
+          // /omni reuses the detailed diagnostics that the dedicated /coding
+          // route already uses (the response facts in error.upstream plus the
+          // shared classifyCodingFailure()) instead of the status-only
+          // classification above. Every other mode keeps the old behaviour.
+          const omni = forcedOmni ? describeOmniFailure(error, model, env) : null;
+          const retryAfter = omni ? omni.retryAfter || 0 : 0;
+
+          // /omni retries transient failures only. The generic rule below is
+          // unchanged for /auto, /chat, /youtube and every other caller.
+          const transient = omni
+            ? omni.retryable && retryAfter <= CODING_MAX_RETRY_AFTER_S
+            : [429, 502, 503, 504].includes(status) ||
+              /\b(429|502|503|504)\b|resource pressure|temporarily unavailable|overloaded|rate limit/i.test(reason);
+          const willRetry = transient && attempt < maxAttempts;
+
           record({
             provider: route.name, model, urlConfigured, keyConfigured,
-            attempt, httpStatus: status, category, skipped: false
+            attempt, httpStatus: status, category, skipped: false,
+            ...(omni ? { ref: omniRef, willRetry, ...omniLogFields(omni) } : {})
           });
           routeFailure = {
             provider: route.name,
             model,
             category,
             status,
-            reason: describeFailureReason(route.name, category, status, reason)
+            reason: omni
+              ? omni.reason
+              : describeFailureReason(route.name, category, status, reason),
+            ...(omni ? { diagnostics: omniLogFields(omni) } : {})
           };
           modelFailures.set(model, routeFailure);
 
           errors.push(
             `${route.name} / ${model} (attempt ${attempt}/${maxAttempts}): ${reason}`
           );
+
+          // One structured line per failed /omni attempt: origin, subtype,
+          // response facts, the sanitized excerpt and the retry decision.
+          if (omni) {
+            log("ai_omni_attempt_failed", {
+              ref: omniRef,
+              provider: route.name,
+              model,
+              attempt,
+              maxAttempts,
+              willRetry,
+              ...omniLogFields(omni)
+            });
+          }
 
           // A timeout means this route is not responding. Do not keep
           // retrying it or its other models; move on to the next route.
@@ -4567,13 +4697,9 @@ async function callAI(env, messages, chatId, origin, options = {}) {
             break;
           }
 
-          const transient =
-            [429, 502, 503, 504].includes(status) ||
-            /\b(429|502|503|504)\b|resource pressure|temporarily unavailable|overloaded|rate limit/i.test(reason);
-
-          if (transient && attempt < maxAttempts) {
+          if (willRetry) {
             await new Promise(resolve =>
-              setTimeout(resolve, attempt * retryBase)
+              setTimeout(resolve, Math.max(attempt * retryBase, retryAfter * 1000))
             );
             continue;
           }
@@ -4640,17 +4766,33 @@ async function callAI(env, messages, chatId, origin, options = {}) {
   if (forcedOmni) {
     const message = buildOmniFailureMessage({
       failures: failures.map(f => ({ provider: f.provider, reason: f.reason })),
-      notConfigured
-    });
+      notConfigured,
+      // The /omni line carries the origin, the HTTP status, the content type,
+      // the body kind and the subtype, so it needs more room than the default
+      // 200 characters. The text is still one bounded, URL-free line.
+      reasonMaxChars: 320
+    }) + (omniRef ? `\n\nLog ref: ${omniRef}` : "");
+    // Structured diagnostics of every /omni failure, kept in the log and in the
+    // returned result (the response facts are never discarded).
+    const diagnostics = failures.map(f => ({
+      provider: f.provider,
+      model: f.model,
+      category: f.category,
+      ...omniLogFields(f.diagnostics)
+    }));
     log("ai_omni_forced_failed", {
+      ref: omniRef,
       failed: failures.map(f => f.provider),
-      notConfigured
+      notConfigured,
+      attempts: attemptLog.length,
+      diagnostics
     });
     return finish(false, {
       answer: null,
       provider: null,
       model: null,
-      error: redactSecrets(message, env).slice(0, 1500)
+      error: redactSecrets(message, env).slice(0, 1500),
+      diagnostics
     });
   }
 
@@ -4959,6 +5101,8 @@ function sanitizeUpstreamExcerpt(body, apiKey) {
   if (apiKey && apiKey.length >= 4) text = text.split(apiKey).join("[REDACTED]");
   text = text
     .replace(/"(content|reasoning_content|reasoning|arguments|prompt|input|text)"\s*:\s*"(?:[^"\\]|\\.)*("|$)/gi, '"$1":"[omitted]"')
+    // Same fields inside a JSON body, where the quotes arrive escaped.
+    .replace(/\\"(content|reasoning_content|reasoning|arguments|prompt|input|text)\\"\s*:\s*\\"(?:[^"\\]|\\.)*(\\"|$)/gi, '\\"$1\\":\\"[omitted]\\"')
     .replace(/<(script|style)\b[\s\S]*?(<\/\1>|$)/gi, " ")
     .replace(/<[^>]*>/g, " ");
   return redactSecrets(text)
@@ -4975,7 +5119,8 @@ function sanitizeUpstreamExcerpt(body, apiKey) {
 
 // Facts about a failed response, attached to the thrown error as error.upstream.
 // `detail` is for classification only: it is never logged or shown as is.
-function describeUpstream(response, body, data, parsed) {
+// `excerpt` and `upstreamMessage` are the sanitized copies that may be logged.
+function describeUpstream(response, body, data, parsed, apiKey = "") {
   const trimmed = String(body ?? "").trim();
   const header = name => String(response.headers?.get(name) || "");
   let bodyKind = "json";
@@ -4995,6 +5140,13 @@ function describeUpstream(response, body, data, parsed) {
     retryAfter: /^\s*\d+\s*$/.test(header("retry-after")) ? Number(header("retry-after")) : 0,
     bodyKind,
     detail: String(detail).slice(0, 2000),
+    // Log-safe copies of the response. The raw body never leaves this
+    // function: credentials, prompt/message content and HTML are removed by
+    // sanitizeUpstreamExcerpt(). `upstreamMessage` is only filled when the
+    // upstream sent a structured (JSON) error, so a gateway HTML page and an
+    // upstream provider error can be told apart in the logs.
+    excerpt: sanitizeUpstreamExcerpt(body, apiKey),
+    upstreamMessage: parsed ? sanitizeUpstreamExcerpt(detail, apiKey) : "",
     code: String(data?.error?.code ?? data?.code ?? "").slice(0, 100),
     type: String(data?.error?.type ?? "").slice(0, 100),
     hasChoice: Boolean(data?.choices?.[0]),
@@ -5059,7 +5211,7 @@ async function requestAI(
     error.category = response.ok
       ? "invalid_response"
       : (response.status >= 500 ? "server_error" : "http_error");
-    error.upstream = describeUpstream(response, body, null, false);
+    error.upstream = describeUpstream(response, body, null, false, apiKey);
     log("ai_response_invalid_json", {
       ref: options.diagnosticRef || null,
       provider,
@@ -5125,7 +5277,7 @@ async function requestAI(
     );
     error.status = response.status;
     error.category = response.status >= 500 ? "server_error" : "http_error";
-    error.upstream = describeUpstream(response, body, data, true);
+    error.upstream = describeUpstream(response, body, data, true, apiKey);
     throw error;
   }
 
@@ -5143,7 +5295,7 @@ async function requestAI(
     );
     error.status = response.status;
     error.category = "invalid_response";
-    error.upstream = describeUpstream(response, body, data, true);
+    error.upstream = describeUpstream(response, body, data, true, apiKey);
     throw error;
   }
 
