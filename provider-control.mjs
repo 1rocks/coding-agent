@@ -272,12 +272,12 @@ export function formatFallbackNotice({ from, to, reason, mode, skipped = [] }) {
 
 // failures: [{ provider, reason }], notConfigured: [providerName]
 // The first line is deliberately short: some callers truncate the text.
-export function buildOmniFailureMessage({ failures = [], notConfigured = [] }) {
+export function buildOmniFailureMessage({ failures = [], notConfigured = [], reasonMaxChars = REASON_MAX_CHARS }) {
   const lines = [
     "OmniRoute-only mode (/omni): no OmniRoute endpoint could answer. No other provider was used. Send /auto to allow fallback.",
     ""
   ];
-  for (const f of failures) lines.push(`- ${f.provider}: ${sanitizeReason(f.reason)}`);
+  for (const f of failures) lines.push(`- ${f.provider}: ${sanitizeReason(f.reason, reasonMaxChars)}`);
   for (const name of notConfigured) lines.push(`- ${name}: not configured`);
   return lines.join("\n").trim();
 }
