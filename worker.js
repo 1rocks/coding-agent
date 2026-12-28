@@ -49,7 +49,12 @@ import {
 // ============================================================
 
 const MODEL = "openrouter/free";
-const DEFAULT_OMNIROUTE_MODEL = "gemini/gemini-3-flash-preview";
+// NOTE: there is deliberately no default OmniRoute model any more. The old
+// built-in default was a provider/model identifier (a Gemini flash preview
+// alias) that was silently sent whenever OMNIROUTE_MODEL was unset, which is
+// exactly how /omni ended up requesting a model the user never configured.
+// Model identifiers now come only from OMNIROUTE_MODEL / OMNIROUTE_MODELS
+// (see getOmniRouteModels()).
 const OWNER = "1rocks";
 const REPO = "coding-agent";
 
@@ -4187,6 +4192,39 @@ function codingModel(env) {
   return String(env.CODING_OMNIROUTE_MODEL || "").trim() || DEFAULT_CODING_OMNIROUTE_MODEL;
 }
 
+// ------------------------------------------------------------
+// SHARED HOSTLESS REQUEST CONSTRUCTION  (/coding and /omni)
+//
+// /coding is the route that is proven to work against Hostless OmniRoute with
+// a combo alias. What it actually sends is:
+//
+//   POST <OMNIROUTE_BASE_URL>/v1/chat/completions
+//   Authorization: Bearer <OMNIROUTE_API_KEY>
+//   Content-Type: application/json
+//   {
+//     "model": "<the configured identifier, verbatim>",
+//     "messages": [...],
+//     "max_tokens": <maxTokens>,
+//     "temperature": 0.2,
+//     "tool_choice": "none",
+//     "stream": false
+//   }
+//
+// /omni sends the same thing: it reuses this builder instead of assembling its
+// own options, so the endpoint, the headers and the payload shape can no
+// longer drift between the working route and the failing one. The only
+// differences left between the two routes are the model identifier
+// (CODING_OMNIROUTE_MODEL vs OMNIROUTE_MODEL) and the response handling.
+// ------------------------------------------------------------
+function hostlessRequestOptions(options = {}, diagnosticRef = null) {
+  return {
+    ...options,
+    hostlessToolChoice: "none",
+    hostlessStream: false,
+    ...(diagnosticRef ? { diagnosticRef } : {})
+  };
+}
+
 // Decides where a failed /coding attempt came from and whether retrying can
 // help. `reason` is shown in Telegram, so it is built only from fixed text and
 // never from upstream response content.
@@ -4228,6 +4266,14 @@ function classifyCodingFailure(error, model) {
           "A provider behind the combo rejected its credentials.")
       : failure("gateway_auth", "Hostless OmniRoute",
           "Hostless OmniRoute rejected the request. Check OMNIROUTE_API_KEY and that key's permissions.");
+  }
+  // Hostless reports a rejected alias or combo member with the error type or
+  // code "model_configuration". Trust that code, so the classification does
+  // not depend on the English wording of the upstream message.
+  if ([400, 404, 422].includes(status) &&
+      /model_configuration|model[ _-]?not[ _-]?found|unknown[ _-]?model|unsupported[ _-]?model/i.test(text)) {
+    return failure("model_configuration", "Model configuration",
+      `The model alias "${model}" or a model in its combo was rejected. Check the combo and CODING_OMNIROUTE_MODEL.`);
   }
   if ([400, 404, 422].includes(status) && /model|combo/i.test(text) &&
       /not found|not_found|unknown|invalid|does not exist|not supported|unsupported|no such/i.test(text)) {
@@ -4323,8 +4369,26 @@ function omniLogFields(diagnostics = {}) {
     upstreamMessage: diagnostics.upstreamMessage ?? null,
     excerpt: diagnostics.excerpt ?? null,
     httpStatus: diagnostics.httpStatus ?? null,
+    // The identifier that was requested and the identifier that actually left
+    // the Worker. They are recorded separately so a rejection can never be
+    // explained away by "some other model was sent".
+    requestedModel: diagnostics.requestedModel ?? null,
+    outgoingModel: diagnostics.outgoingModel ?? null,
+    endpoint: diagnostics.endpoint ?? null,
     retryable: Boolean(diagnostics.retryable)
   };
+}
+
+// The request URL as it may appear in the log. Host, path and port are not
+// credentials; any userinfo and query string are removed anyway so that a key
+// can never travel with a URL.
+function sanitizeEndpoint(url) {
+  const raw = String(url ?? "").trim();
+  if (!raw) return null;
+  return raw
+    .replace(/\/\/[^/@\s]*@/, "//")
+    .replace(/[?#][^\s]*$/, "")
+    .slice(0, 300);
 }
 
 // One failed /omni attempt, described with the shared diagnostics.
@@ -4347,6 +4411,10 @@ function describeOmniFailure(error, model, env) {
     httpStatus,
     bodyKind: up?.bodyKind || null,
     contentType: up?.contentType || null,
+    // What was asked for, what was actually sent, and where it was sent.
+    requestedModel: model,
+    outgoingModel: up?.outgoingModel || null,
+    endpoint: up?.endpoint || null,
     retryable: Boolean(failure.retry),
     retryAfter: Number(up?.retryAfter) || 0,
     upstreamMessage: up?.upstreamMessage ? sanitizeUpstreamExcerpt(up.upstreamMessage, apiKey) : null,
@@ -4368,6 +4436,75 @@ function describeOmniFailure(error, model, env) {
     kind: failure.kind,
     reason: `${failure.origin} \u2014 ${reason}${facts ? ` [${facts}]` : ""}`
   };
+}
+
+// ------------------------------------------------------------
+// /omni MODEL IDENTITY CHECK (diagnostic only)
+//
+// Hostless OmniRoute publishes the models and combos it accepts, for THIS API
+// key, on GET <base>/v1/models. When an identifier is rejected we ask the
+// gateway what it advertises and log whether the configured string exists
+// verbatim, matches only when the case is changed, or is unknown. The result
+// never replaces, rewrites or retries the requested model: it only makes the
+// difference between "the Worker asked for the wrong thing" and "Hostless does
+// not publish this identifier" visible in the log.
+// ------------------------------------------------------------
+const MODEL_CATALOG_TIMEOUT_MS = 8000;
+
+async function diagnoseOmniModelIdentity(env, route, model, ref = null) {
+  const base = String(route?.baseUrl || "").replace(/\/+$/, "");
+  if (!base || !route?.apiKey) return null;
+  const endpoint = base.endsWith("/v1") ? base + "/models" : base + "/v1/models";
+  try {
+    const { response, text } = await fetchTextWithTimeout(
+      endpoint,
+      { method: "GET", headers: { Authorization: `Bearer ${route.apiKey}` } },
+      MODEL_CATALOG_TIMEOUT_MS,
+      `${route.name} model catalog`
+    );
+    if (!response.ok) {
+      log("ai_omni_model_catalog_unavailable", {
+        ref,
+        requestedModel: model,
+        httpStatus: response.status
+      });
+      return null;
+    }
+    const parsed = JSON.parse(text);
+    const entries = Array.isArray(parsed?.data) ? parsed.data
+      : Array.isArray(parsed?.models) ? parsed.models
+      : Array.isArray(parsed) ? parsed : [];
+    const ids = entries
+      .map(entry => (typeof entry === "string" ? entry : entry?.id ?? entry?.name))
+      .filter(id => typeof id === "string" && id.trim())
+      .map(id => id.trim());
+    const lower = model.toLowerCase();
+    const advertisedExact = ids.includes(model);
+    const caseVariants = advertisedExact
+      ? []
+      : ids.filter(id => id.toLowerCase() === lower).slice(0, 3);
+    const nearMatches = advertisedExact || caseVariants.length
+      ? []
+      : ids.filter(id => id.toLowerCase().includes(lower) || lower.includes(id.toLowerCase())).slice(0, 5);
+    const result = {
+      ref,
+      requestedModel: model,
+      endpoint: sanitizeEndpoint(endpoint),
+      advertisedCount: ids.length,
+      advertisedExact,
+      caseVariants,
+      nearMatches
+    };
+    log("ai_omni_model_catalog_checked", result);
+    return result;
+  } catch (error) {
+    log("ai_omni_model_catalog_failed", {
+      ref,
+      requestedModel: model,
+      error: sanitizeReason(redactSecrets(errorMessage(error), env), 160)
+    });
+    return null;
+  }
 }
 
 async function callCodingAI(env, messages, chatId, options = {}) {
@@ -4421,12 +4558,9 @@ async function callCodingAI(env, messages, chatId, options = {}) {
   const startedAt = Date.now();
   const history = [];
   // /coding only needs text: ask for one JSON object and no tool calls.
-  const requestOptions = {
-    ...options,
-    hostlessToolChoice: "none",
-    hostlessStream: false,
-    diagnosticRef: ref
-  };
+  // /omni builds its options with the same function, so the two routes cannot
+  // drift apart again.
+  const requestOptions = hostlessRequestOptions(options, ref);
 
   for (let attempt = 1; ; attempt++) {
     try {
@@ -4599,6 +4733,19 @@ async function callAI(env, messages, chatId, origin, options = {}) {
       continue;
     }
 
+    // No model identifier configured for this route. Nothing is guessed: the
+    // route is skipped and the reason names the env var that is missing.
+    if (!route.models.filter(Boolean).length) {
+      const envVar = route.name === PROVIDER_NAMES.hostless ? "OMNIROUTE_MODEL" : "BACKUP_OMNIROUTE_MODEL";
+      record({
+        provider: route.name, model: null, urlConfigured, keyConfigured,
+        attempt: 0, httpStatus: null, category: "not_configured", skipped: true
+      });
+      notConfigured.push(`${route.name} (${envVar} not set)`);
+      errors.push(`${route.name}: no model configured (${envVar} not set), skipped.`);
+      continue;
+    }
+
     let stopRoute = false;
     let routeFailure = null; // the last failure on this route
     const modelFailures = new Map(); // last failure of each model tried
@@ -4608,6 +4755,14 @@ async function callAI(env, messages, chatId, origin, options = {}) {
 
       const maxAttempts = 3;
 
+      // /omni: the request is assembled by the same builder the working
+      // /coding route uses, so the endpoint, the Authorization header and the
+      // payload shape are identical to /coding. The model identifier is the
+      // configured one (OMNIROUTE_MODEL, verbatim) and nothing else differs.
+      // The object is mutable so the tool_choice fallback below can drop it
+      // for the SAME model instead of switching to another one.
+      let omniOptions = forcedOmni ? hostlessRequestOptions(options, omniRef) : null;
+
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
           const result = await requestAI(
@@ -4616,9 +4771,9 @@ async function callAI(env, messages, chatId, origin, options = {}) {
             model,
             messages,
             {},
-            // /omni adds only the log reference. The request payload, model
-            // alias and headers are exactly what they were before.
-            omniRef ? { ...options, diagnosticRef: omniRef } : options,
+            omniOptions
+              ? omniOptions
+              : (omniRef ? { ...options, diagnosticRef: omniRef } : options),
             route.name
           );
 
@@ -4647,13 +4802,23 @@ async function callAI(env, messages, chatId, origin, options = {}) {
           const omni = forcedOmni ? describeOmniFailure(error, model, env) : null;
           const retryAfter = omni ? omni.retryAfter || 0 : 0;
 
+          // /omni and /coding share the same safety valve: some strict
+          // upstreams reject tool_choice when no tool schema is sent. The
+          // SAME configured model is retried once without it - no other model
+          // and no other provider is involved.
+          const rejectedToolChoice = Boolean(omniOptions) &&
+            omniOptions.hostlessToolChoice === "none" &&
+            (status === 400 || status === 422) &&
+            /tool_choice/i.test(error?.upstream?.detail || "");
+          if (rejectedToolChoice) delete omniOptions.hostlessToolChoice;
+
           // /omni retries transient failures only. The generic rule below is
           // unchanged for /auto, /chat, /youtube and every other caller.
           const transient = omni
             ? omni.retryable && retryAfter <= CODING_MAX_RETRY_AFTER_S
             : [429, 502, 503, 504].includes(status) ||
               /\b(429|502|503|504)\b|resource pressure|temporarily unavailable|overloaded|rate limit/i.test(reason);
-          const willRetry = transient && attempt < maxAttempts;
+          const willRetry = (transient || rejectedToolChoice) && attempt < maxAttempts;
 
           record({
             provider: route.name, model, urlConfigured, keyConfigured,
@@ -4698,10 +4863,19 @@ async function callAI(env, messages, chatId, origin, options = {}) {
           }
 
           if (willRetry) {
-            await new Promise(resolve =>
-              setTimeout(resolve, Math.max(attempt * retryBase, retryAfter * 1000))
-            );
+            const delay = rejectedToolChoice
+              ? 0
+              : Math.max(attempt * retryBase, retryAfter * 1000);
+            await new Promise(resolve => setTimeout(resolve, delay));
             continue;
+          }
+
+          // The identifier was rejected. Hostless routes combos by their exact
+          // advertised name, so ask the gateway what it publishes for THIS key
+          // and record whether the configured string exists verbatim. This is
+          // diagnostic only: it never changes or replaces the requested model.
+          if (omni && omni.subtype === "model_configuration") {
+            await diagnoseOmniModelIdentity(env, route, model, omniRef);
           }
 
           // /omni never switches away from the selected model.
@@ -4859,25 +5033,38 @@ async function callAI(env, messages, chatId, origin, options = {}) {
   });
 }
 
+// ------------------------------------------------------------
+// /omni MODEL SELECTION
+//
+// OMNIROUTE_MODEL is the primary identifier sent to Hostless OmniRoute. It is
+// sent VERBATIM (only trimmed): OmniRoute resolves combos by the exact name
+// that its dashboard advertises, so the Worker never slugifies, prefixes,
+// lower-cases or otherwise "corrects" the value.
+// OMNIROUTE_MODELS only contributes explicitly configured extra identifiers.
+// There is no built-in default model and no provider is ever substituted: if
+// OMNIROUTE_MODEL is missing, /omni reports a configuration error instead of
+// quietly requesting something the user never configured.
+// ------------------------------------------------------------
+
+// Splits a comma/newline separated list of model identifiers.
+function omniRouteModelEntries(rawValue) {
+  return String(rawValue ?? "")
+    .split(/[,\n]/)
+    .map(value => value.trim())
+    .filter(Boolean);
+}
+
 function getOmniRouteModels(env) {
   const models = [];
+  const add = (value) => {
+    const model = String(value ?? "").trim();
+    // An exact duplicate would only repeat the same rejected request.
+    if (model && !models.includes(model)) models.push(model);
+  };
 
-  const primary = String(
-    env.OMNIROUTE_MODEL || DEFAULT_OMNIROUTE_MODEL
-  ).trim();
-
-  if (primary) models.push(primary);
-
-  if (env.OMNIROUTE_MODELS) {
-    for (const model of String(env.OMNIROUTE_MODELS)
-      .split(",")
-      .map(v => v.trim())
-      .filter(Boolean)) {
-      if (!models.includes(model)) {
-        models.push(model);
-      }
-    }
-  }
+  // The primary combo/model identifier always comes first.
+  add(env.OMNIROUTE_MODEL);
+  for (const model of omniRouteModelEntries(env.OMNIROUTE_MODELS)) add(model);
 
   return models;
 }
@@ -4893,14 +5080,11 @@ function getOmniRouteModels(env) {
 const PROVIDER_COMMANDS = new Set(["omni", "auto", "ai-status", "ai_status", "providers"]);
 const PROBE_TIMEOUT_MS = 8000;
 
-// Same value callAI() has always used for the Render OmniRoute model.
+// Render OmniRoute is the second OmniRoute endpoint, not a different provider.
+// It uses its own explicitly configured identifier(s) and, exactly like
+// Hostless, never falls back to a built-in default model.
 function getBackupOmniRouteModels(env) {
-  return [
-    String(
-      env.BACKUP_OMNIROUTE_MODEL ||
-      DEFAULT_OMNIROUTE_MODEL
-    ).trim()
-  ];
+  return omniRouteModelEntries(env.BACKUP_OMNIROUTE_MODEL);
 }
 
 function omniRouteConfigured(env) {
@@ -5173,6 +5357,15 @@ async function requestAI(
   const timeoutMs = options.timeoutMs || AI_TIMEOUT_MS;
   const maxTokens = options.maxTokens || CHAT_MAX_TOKENS;
 
+  // The exact endpoint and the exact `model` value that leave the Worker.
+  // They are attached to every thrown error (error.upstream) so a rejected
+  // model can always be compared with the identifier that was requested.
+  const requestFacts = {
+    endpoint: sanitizeEndpoint(endpoint),
+    outgoingModel: model
+  };
+  const withRequestFacts = (upstream) => ({ ...upstream, ...requestFacts });
+
   const { response, text: body } = await fetchTextWithTimeout(
     endpoint,
     {
@@ -5211,7 +5404,7 @@ async function requestAI(
     error.category = response.ok
       ? "invalid_response"
       : (response.status >= 500 ? "server_error" : "http_error");
-    error.upstream = describeUpstream(response, body, null, false, apiKey);
+    error.upstream = withRequestFacts(describeUpstream(response, body, null, false, apiKey));
     log("ai_response_invalid_json", {
       ref: options.diagnosticRef || null,
       provider,
@@ -5277,7 +5470,7 @@ async function requestAI(
     );
     error.status = response.status;
     error.category = response.status >= 500 ? "server_error" : "http_error";
-    error.upstream = describeUpstream(response, body, data, true, apiKey);
+    error.upstream = withRequestFacts(describeUpstream(response, body, data, true, apiKey));
     throw error;
   }
 
@@ -5295,7 +5488,7 @@ async function requestAI(
     );
     error.status = response.status;
     error.category = "invalid_response";
-    error.upstream = describeUpstream(response, body, data, true, apiKey);
+    error.upstream = withRequestFacts(describeUpstream(response, body, data, true, apiKey));
     throw error;
   }
 
