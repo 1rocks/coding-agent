@@ -33,7 +33,13 @@ function createRequestHarness(responseBody) {
         text: JSON.stringify(responseBody)
       };
     },
-    log: () => {}
+    log: () => {},
+    // Diagnostic helpers that requestAI() calls. These tests cover payloads and
+    // failure behavior; the helpers are covered by diagnostics.test.mjs.
+    sanitizeEndpoint: url => url,
+    sanitizeUpstreamExcerpt: () => "",
+    describeUpstream: () => ({}),
+    diagnosticHeaders: () => ({})
   };
   const requestAI = vm.runInNewContext(`(${requestAiSource})`, context);
 
@@ -102,6 +108,12 @@ test("empty tool-call responses still fail instead of succeeding without text", 
 
   await assert.rejects(
     harness.request("Hostless OmniRoute", { hostlessToolChoice: "none" }),
-    error => error.message === "AI provider returned no usable text."
+    error => {
+      assert.match(error.message, /^AI provider returned no usable text\./);
+      assert.match(error.message, /HTTP 200/);
+      assert.match(error.message, /finish=tool_calls/);
+      assert.match(error.message, /tool_calls=1$/);
+      return true;
+    }
   );
 });
