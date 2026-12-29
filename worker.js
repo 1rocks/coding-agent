@@ -1,3 +1,4 @@
+
 import { resolveYouTubeContent } from "./youtube-transcript-providers.mjs";
 import { DurableObject } from "cloudflare:workers";
 import {
@@ -4599,6 +4600,10 @@ async function callCodingAI(env, messages, chatId, options = {}) {
       log("coding_ai_attempt_failed", {
         ref, model, attempt, kind: failure.kind, origin: failure.origin,
         httpStatus: status, willRetry,
+        contentType: error?.upstream?.contentType ?? null,
+        bodyKind: error?.upstream?.bodyKind ?? null,
+        ...(error?.upstream?.headers || {}),
+        excerpt: error?.upstream?.excerpt || null,
         error: sanitizeUpstreamExcerpt(redactSecrets(errorMessage(error), env), env.OMNIROUTE_API_KEY)
       });
 
@@ -4609,9 +4614,14 @@ async function callCodingAI(env, messages, chatId, options = {}) {
           contentType,
           `${attempt} attempt${attempt === 1 ? "" : "s"}${attempt > 1 ? ` (${history.join(", ")})` : ""}`
         ].filter(Boolean).join(" | ");
+        // Header facts of the last attempt. Never any response body text.
+        const headerLines = DIAGNOSTIC_HEADERS
+          .filter(([field]) => TELEGRAM_DIAGNOSTIC_FIELDS.includes(field) && error?.upstream?.headers?.[field])
+          .map(([field, label]) => `\n${label}: ${error.upstream.headers[field]}`)
+          .join("");
         return finish(false, {
           answer: null,
-          error: `Source: ${failure.origin}\n${failure.reason}\n${summary}\nLog ref: ${ref}`,
+          error: `Source: ${failure.origin}\n${failure.reason}\n${summary}${headerLines}\nLog ref: ${ref}`,
           statusNote: `${failure.origin}: ${failure.reason}`,
           failureKind: failure.kind,
           category,
@@ -5301,6 +5311,45 @@ function sanitizeUpstreamExcerpt(body, apiKey) {
     .slice(0, 300);
 }
 
+// Response headers that identify which hop produced a failure.
+const DIAGNOSTIC_HEADERS = [
+  ["server", "Server", "server"],
+  ["cfRay", "CF-Ray", "cf-ray"],
+  ["requestId", "X-Request-ID", "x-request-id"],
+  ["omnirouteRequestId", "X-OmniRoute-Request-ID", "x-omniroute-request-id"],
+  ["omnirouteProvider", "X-OmniRoute-Provider", "x-omniroute-provider"],
+  ["omnirouteModel", "X-OmniRoute-Model", "x-omniroute-model"],
+  ["omnirouteComboTrace", "X-OmniRoute-Combo-Trace", "x-omniroute-combo-trace"]
+];
+
+// The only header fields shown in Telegram; the others are for logs only.
+const TELEGRAM_DIAGNOSTIC_FIELDS = ["server", "cfRay", "requestId", "omnirouteRequestId"];
+
+// Header values are upstream-controlled: strip credentials, then bound them.
+// Not sanitizeUpstreamExcerpt(), which would also mask long request IDs.
+function safeHeaderValue(value, apiKey) {
+  let text = String(value ?? "");
+  if (apiKey && apiKey.length >= 4) text = text.split(apiKey).join("[REDACTED]");
+  return redactSecrets(text)
+    .replace(/(authorization|api[_-]?key|token|secret|password|cookie)(["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic)\s+)?[^\s"'&,;|]{4,}/gi, "$1$2[REDACTED]")
+    .replace(/\b(Bearer|Basic)\s+[^\s"',]{4,}/gi, "$1 [REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[REDACTED]")
+    .replace(/\b(AIza|gsk_|csk-|hf_|xai-|nvapi-|sk-|pk-|rk-)[A-Za-z0-9_-]{4,}/g, "[REDACTED]")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .trim()
+    .slice(0, 200);
+}
+
+// Only the diagnostic headers that were actually present.
+function diagnosticHeaders(response, apiKey) {
+  const found = {};
+  for (const [field, , name] of DIAGNOSTIC_HEADERS) {
+    const value = safeHeaderValue(response.headers?.get(name), apiKey);
+    if (value) found[field] = value;
+  }
+  return found;
+}
+
 // Facts about a failed response, attached to the thrown error as error.upstream.
 // `detail` is for classification only: it is never logged or shown as is.
 // `excerpt` and `upstreamMessage` are the sanitized copies that may be logged.
@@ -5320,6 +5369,7 @@ function describeUpstream(response, body, data, parsed, apiKey = "") {
     : trimmed;
   return {
     status: response.status,
+    headers: diagnosticHeaders(response, apiKey),
     contentType: header("content-type").match(/^[\w.+-]+\/[\w.+-]+/)?.[0] || null,
     retryAfter: /^\s*\d+\s*$/.test(header("retry-after")) ? Number(header("retry-after")) : 0,
     bodyKind,
@@ -5397,21 +5447,27 @@ async function requestAI(
   try {
     data = JSON.parse(body);
   } catch {
+    const upstream = describeUpstream(response, body, null, false, apiKey);
+    // A non-2xx status is the failure; its body not being JSON is a detail.
+    // Only a 2xx response is reported as invalid JSON.
     const error = new Error(
-      "AI provider returned invalid JSON. HTTP " + response.status
+      response.ok
+        ? "AI provider returned invalid JSON. HTTP " + response.status
+        : `HTTP ${response.status}: AI provider returned a non-JSON error response (${upstream.contentType || "no content type"})`
     );
     error.status = response.status;
     error.category = response.ok
       ? "invalid_response"
       : (response.status >= 500 ? "server_error" : "http_error");
-    error.upstream = withRequestFacts(describeUpstream(response, body, null, false, apiKey));
-    log("ai_response_invalid_json", {
+    error.upstream = withRequestFacts(upstream);
+    log(response.ok ? "ai_response_invalid_json" : "ai_response_http_error", {
       ref: options.diagnosticRef || null,
       provider,
       model,
       httpStatus: response.status,
       contentType: error.upstream.contentType,
       bodyKind: error.upstream.bodyKind,
+      ...error.upstream.headers,
       bodyLength: String(body ?? "").length,
       // A stream or cut-off JSON can carry model text, which is masked.
       excerpt: sanitizeUpstreamExcerpt(body, apiKey)
@@ -5440,6 +5496,9 @@ async function requestAI(
     ),
     httpStatus: response.status,
     contentType: response.headers.get("content-type"),
+    ...diagnosticHeaders(response, apiKey),
+    // Error responses only: a 2xx body can carry model output.
+    ...(response.ok ? {} : { excerpt: sanitizeUpstreamExcerpt(body, apiKey) }),
     bodyType: data === null ? "null" : Array.isArray(data) ? "array" : typeof data,
     bodyKeys: diagnosticKeys(data),
     choicesType: Array.isArray(data?.choices) ? "array" : typeof data?.choices,
