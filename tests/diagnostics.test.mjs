@@ -1,199 +1,162 @@
-from pathlib import Path
-
-root = Path("/mnt/data")
-tests_dir = root / "tests"
-tests_dir.mkdir(exist_ok=True)
-
-test_file = tests_dir / "diagnostics.test.mjs"
-test_file.write_text(r'''// LOKI upstream diagnostics tests.
-// Requires Node.js 22.15+ (`node --test tests/diagnostics.test.mjs`).
-//
-// These tests load the Worker source with its Cloudflare-only imports stubbed,
-// then exercise requestAI() against mocked upstream responses.
-
+// Run: node --test tests/diagnostics.test.mjs   (Node 22.15 or newer)
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { pathToFileURL } from "node:url";
-import { resolve } from "node:path";
 import { registerHooks } from "node:module";
+import { existsSync } from "node:fs";
 
-const workerPath = resolve("worker.js");
-const workerUrl = pathToFileURL(workerPath).href;
-const workerSource = await readFile(workerPath, "utf8");
+const workerUrl = new URL(process.env.WORKER_PATH || "../worker.js", import.meta.url);
 
+// Stand-ins for the Workers runtime, and for sibling modules only if absent.
+const noop = names => names.map(n => `export function ${n}() {}`).join("\n");
 const stubs = {
-  "cloudflare:workers": `export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }`,
-  "./youtube-transcript-providers.mjs": `export const resolveYouTubeContent = async () => null;`,
-  "./coding-intent.mjs": `
-    export const INTENT = {};
-    export const classifyCodingIntent = () => ({});
-    export const parseClarificationAnswer = () => null;
-    export const extractKeywords = () => [];
-    export const buildExcerpts = () => [];
-    export const applyEdits = () => ({});
-    export const trimHistoryForPrompt = value => value;
-  `,
-  "./youtube-captions.mjs": `
-    export class YouTubeCaptionError extends Error {}
-    export const parseYouTubeUrl = () => null;
-    export const fetchPlayerResponse = async () => null;
-    export const getTranscriptFromPlayer = async () => null;
-    export const describeCaptionFailure = () => "";
-  `,
+  "cloudflare:workers": "export class DurableObject {}",
+  "./youtube-transcript-providers.mjs": noop(["resolveYouTubeContent"]),
+  "./coding-intent.mjs": "export const INTENT = {};" + noop(["classifyCodingIntent",
+    "parseClarificationAnswer", "extractKeywords", "buildExcerpts", "applyEdits",
+    "trimHistoryForPrompt"]),
+  "./youtube-captions.mjs": "export class YouTubeCaptionError extends Error {}\n" +
+    noop(["parseYouTubeUrl", "fetchPlayerResponse", "getTranscriptFromPlayer",
+      "describeCaptionFailure"]),
   "./provider-control.mjs": `
-    export const PROVIDER_NAMES = { hostless: "hostless" };
-    export const PROVIDER_MODE = {};
-    export const getProviderMode = () => "auto";
-    export const setProviderMode = () => {};
-    export const readProviderState = () => ({});
-    export const readProviderHealth = () => ({});
-    export const recordProviderOutcome = () => {};
-    export const sanitizeReason = value => String(value ?? "");
-    export const classifyProbeStatus = () => ({});
-    export const formatModeChanged = () => "";
-    export const formatFallbackNotice = () => "";
-    export const formatAiStatus = () => "";
-    export const formatProviders = () => "";
-    export const buildOmniFailureMessage = () => "";
-  `
+    export const PROVIDER_NAMES = { hostless: "Hostless OmniRoute", render: "Render OmniRoute", openrouter: "OpenRouter Free" };
+    export const PROVIDER_MODE = { OMNI: "omni", AUTO: "auto" };
+    export const sanitizeReason = (v, n = 200) => String(v).slice(0, n);
+  ` + noop(["getProviderMode", "setProviderMode", "readProviderState", "readProviderHealth",
+    "recordProviderOutcome", "classifyProbeStatus", "formatModeChanged",
+    "formatFallbackNotice", "formatAiStatus", "formatProviders", "buildOmniFailureMessage"])
 };
 
 registerHooks({
-  load(url, context, nextLoad) {
-    if (url === workerUrl) {
-      return {
-        format: "module",
-        shortCircuit: true,
-        source: workerSource + `
-          export {
-            requestAI as __test_requestAI,
-            safeHeaderValue as __test_safeHeaderValue,
-            diagnosticHeaders as __test_diagnosticHeaders
-          };
-        `
-      };
+  resolve(specifier, context, next) {
+    const missing = specifier === "cloudflare:workers" ||
+      (specifier in stubs && !existsSync(new URL(specifier, workerUrl)));
+    return missing
+      ? { url: "stub:" + specifier, shortCircuit: true }
+      : next(specifier, context);
+  },
+  load(url, context, next) {
+    if (url.startsWith("stub:")) {
+      return { format: "module", source: stubs[url.slice(5)], shortCircuit: true };
     }
-    const specifier = Object.keys(stubs).find(key => {
-      try {
-        return new URL(key, workerUrl).href === url || key === url;
-      } catch {
-        return key === url;
-      }
-    });
-    if (specifier) {
-      return { format: "module", shortCircuit: true, source: stubs[specifier] };
-    }
-    return nextLoad(url, context);
+    if (url !== workerUrl.href) return next(url, context);
+    const source = next(url, { ...context, format: "module" }).source.toString();
+    // Expose internals to the test without changing the Worker's exports.
+    return { format: "module", shortCircuit: true,
+      source: source + "\nexport { requestAI, callCodingAI };" };
   }
 });
 
-const worker = await import(`${workerUrl}?diagnostics-tests`);
-const requestAI = worker.__test_requestAI;
-const safeHeaderValue = worker.__test_safeHeaderValue;
-const diagnosticHeaders = worker.__test_diagnosticHeaders;
+const { requestAI, callCodingAI } = await import(workerUrl.href);
 
-function mockFetch(response) {
-  globalThis.fetch = async () => response;
+const KEY = "omni-test-key-1234567890";
+const env = { OMNIROUTE_BASE_URL: "https://omni.example", OMNIROUTE_API_KEY: KEY, AI_RETRY_BASE_MS: "0" };
+const messages = [{ role: "user", content: "hi" }];
+
+function mock(t, body, status, headers) {
+  const logs = [];
+  const calls = [];
+  t.mock.method(console, "log", line => logs.push(JSON.parse(line)));
+  t.mock.method(console, "error", () => {});
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push({ url, body: JSON.parse(init.body) });
+    return new Response(body, { status, headers });
+  });
+  return { logs, calls };
 }
+const call = () => requestAI("https://omni.example", KEY, "loki-coding", messages, {}, {}, "Hostless OmniRoute");
+const rejection = async () => {
+  try { await call(); } catch (error) { return error; }
+  assert.fail("expected requestAI to reject");
+};
+const HEADERS = {
+  server: "cloudflare",
+  "cf-ray": "8f1a2b3c4d5e6f70-ALG",
+  "x-request-id": "3f2b8c1e-9d4a-4e7b-a1c2-5f6e7d8c9b0a",
+  "x-omniroute-request-id": "omni-req-42",
+  "x-omniroute-provider": "example-provider",
+  "x-omniroute-model": "example-model",
+  "x-omniroute-combo-trace": `a:502>b:502 api_key=${KEY}`
+};
 
-function response(status, body, contentType = "application/json", headers = {}) {
-  return new Response(body, {
-    status,
-    headers: { "content-type": contentType, ...headers }
+for (const [type, body, kind] of [
+  ["text/plain", "error code: 502", "text"],
+  ["text/html", "<html><body>Bad gateway</body></html>", "html"]
+]) {
+  test(`HTTP 502 ${type} is a server error, not invalid JSON`, async t => {
+    const { logs } = mock(t, body, 502, { "content-type": type, ...HEADERS });
+    const error = await rejection();
+    assert.equal(error.message, `HTTP 502: AI provider returned a non-JSON error response (${type})`);
+    assert.equal(error.category, "server_error");
+    assert.equal(error.status, 502);
+    assert.equal(error.upstream.bodyKind, kind);
+    const entry = logs.find(l => l.event === "ai_response_http_error");
+    assert.equal(entry.server, "cloudflare");
+    assert.equal(entry.cfRay, HEADERS["cf-ray"]);
+    assert.equal(entry.requestId, HEADERS["x-request-id"]);
+    assert.equal(entry.omnirouteRequestId, "omni-req-42");
+    assert.equal(entry.omnirouteProvider, "example-provider");
+    assert.equal(entry.omnirouteModel, "example-model");
+    assert.match(entry.omnirouteComboTrace, /a:502>b:502/);
+    assert.ok(entry.excerpt.length > 0);
+    assert.ok(!JSON.stringify(logs).includes(KEY));
   });
 }
 
-test("safeHeaderValue redacts API keys and bearer credentials", () => {
-  const value = safeHeaderValue(
-    "Bearer sk-secret-value request=abc123",
-    "sk-secret-value"
-  );
-  assert.doesNotMatch(value, /sk-secret-value/);
-  assert.doesNotMatch(value, /Bearer sk-secret-value/);
+test("HTTP 503 JSON keeps its message and logs a redacted, bounded excerpt", async t => {
+  const body = JSON.stringify({ error: { message: "temporarily unavailable" },
+    api_key: KEY, pad: "word ".repeat(200) });
+  const { logs } = mock(t, body, 503, { "content-type": "application/json", server: "nginx" });
+  const error = await rejection();
+  assert.equal(error.message, "HTTP 503: temporarily unavailable");
+  assert.equal(error.category, "server_error");
+  const entry = logs.find(l => l.event === "ai_response_unusable");
+  assert.equal(entry.server, "nginx");
+  assert.ok(entry.excerpt.length > 0 && entry.excerpt.length <= 300);
+  assert.ok(!JSON.stringify(logs).includes(KEY));
 });
 
-test("diagnosticHeaders returns only present, sanitized diagnostic headers", () => {
-  const headers = diagnosticHeaders(new Response("", {
-    headers: {
-      "server": "cloudflare",
-      "cf-ray": "ray-123",
-      "x-omniroute-provider": "private-provider",
-      "x-omniroute-model": "private-model"
-    }
-  }), "");
-  assert.equal(headers.server, "cloudflare");
-  assert.equal(headers.cfRay, "ray-123");
-  assert.equal(headers.omnirouteProvider, "private-provider");
-  assert.equal(headers.omnirouteModel, "private-model");
+test("HTTP 200 invalid JSON is still reported as invalid JSON", async t => {
+  const { logs } = mock(t, '{"choices":[{"content":"private text', 200,
+    { "content-type": "application/json" });
+  const error = await rejection();
+  assert.equal(error.message, "AI provider returned invalid JSON. HTTP 200");
+  assert.equal(error.category, "invalid_response");
+  assert.ok(logs.some(l => l.event === "ai_response_invalid_json"));
+  assert.ok(!JSON.stringify(logs).includes("private text"));
 });
 
-test("HTTP 502 text/plain is classified as a non-JSON upstream error", async () => {
-  mockFetch(response(502, "gateway unavailable", "text/plain"));
-  await assert.rejects(
-    requestAI("https://example.test/v1", "test-key", "loki-coding", [{ role: "user", content: "test" }]),
-    error => {
-      assert.equal(error.status, 502);
-      assert.equal(error.category, "server_error");
-      assert.match(error.message, /^HTTP 502: AI provider returned a non-JSON error response \(text\/plain\)$/);
-      assert.equal(error.upstream.bodyKind, "text");
-      return true;
-    }
-  );
+test("successful response and request payload are unchanged", async t => {
+  const { calls } = mock(t,
+    JSON.stringify({ choices: [{ message: { content: " ok " }, finish_reason: "stop" }] }),
+    200, { "content-type": "application/json" });
+  assert.deepEqual(await call(), { answer: "ok", finishReason: "stop" });
+  assert.deepEqual(calls[0].body,
+    { model: "loki-coding", messages, max_tokens: 4000, temperature: 0.2 });
 });
 
-test("HTTP 502 text/html is classified as a non-JSON upstream error", async () => {
-  mockFetch(response(502, "<html><body>gateway error</body></html>", "text/html"));
-  await assert.rejects(
-    requestAI("https://example.test/v1", "test-key", "loki-coding", [{ role: "user", content: "test" }]),
-    error => {
-      assert.equal(error.status, 502);
-      assert.match(error.message, /non-JSON error response \(text\/html\)/);
-      assert.equal(error.upstream.bodyKind, "html");
-      return true;
-    }
-  );
+test("/coding: three 502 attempts, diagnostics shown, body kept out of Telegram", async t => {
+  const { logs, calls } = mock(t, "upstream-secret-detail", 502,
+    { "content-type": "text/plain", ...HEADERS });
+  const result = await callCodingAI(env, messages, 1);
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(c => c.body.model === "loki-coding" &&
+    c.body.tool_choice === "none" && c.body.stream === false));
+  for (const label of ["HTTP 502", "text/plain", "Server: cloudflare", "CF-Ray:",
+    "X-Request-ID:", "X-OmniRoute-Request-ID:"]) {
+    assert.ok(result.error.includes(label), label);
+  }
+  for (const hidden of ["X-OmniRoute-Provider", "X-OmniRoute-Model", "X-OmniRoute-Combo-Trace",
+    "example-provider", "example-model", "a:502>b:502"]) {
+    assert.ok(!result.error.includes(hidden), hidden);
+  }
+  assert.ok(!result.error.includes("upstream-secret-detail"));
+  assert.ok(!result.error.includes("invalid JSON"));
+  assert.ok(!result.error.includes(KEY));
+  const failed = logs.filter(l => l.event === "coding_ai_attempt_failed");
+  assert.equal(failed.length, 3);
+  assert.equal(failed[2].cfRay, HEADERS["cf-ray"]);
+  assert.equal(failed[2].omnirouteProvider, "example-provider");
+  assert.equal(failed[2].omnirouteModel, "example-model");
+  assert.equal(failed[2].omnirouteComboTrace, "a:502>b:502 api_key=[REDACTED]");
+  assert.equal(failed[2].excerpt, "upstream-secret-detail");
 });
-
-test("HTTP 503 JSON preserves the upstream error message", async () => {
-  mockFetch(response(503, JSON.stringify({ error: { message: "temporarily unavailable" } })));
-  await assert.rejects(
-    requestAI("https://example.test/v1", "test-key", "loki-coding", [{ role: "user", content: "test" }]),
-    error => {
-      assert.equal(error.status, 503);
-      assert.equal(error.message, "HTTP 503: temporarily unavailable");
-      assert.equal(error.category, "server_error");
-      return true;
-    }
-  );
-});
-
-test("HTTP 200 invalid JSON is reported as an invalid response, not an HTTP error", async () => {
-  mockFetch(response(200, "not-json", "text/plain"));
-  await assert.rejects(
-    requestAI("https://example.test/v1", "test-key", "loki-coding", [{ role: "user", content: "test" }]),
-    error => {
-      assert.equal(error.status, 200);
-      assert.equal(error.category, "invalid_response");
-      assert.match(error.message, /invalid JSON/);
-      return true;
-    }
-  );
-});
-
-test("successful response still returns the assistant text", async () => {
-  mockFetch(response(200, JSON.stringify({
-    choices: [{ message: { content: "  diagnostic success  " }, finish_reason: "stop" }]
-  })));
-  const result = await requestAI(
-    "https://example.test/v1",
-    "test-key",
-    "loki-coding",
-    [{ role: "user", content: "test" }]
-  );
-  assert.deepEqual(result, { answer: "diagnostic success", finishReason: "stop" });
-});
-''', encoding="utf-8")
-
-print(f"Created: {test_file}")
-print(f"Size: {test_file.stat().st_size:,} bytes")
