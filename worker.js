@@ -5423,8 +5423,11 @@ async function requestAI(
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-        ...extraHeaders
+                "Content-Type": "application/json",
+        ...extraHeaders,
+        ...(provider !== PROVIDER_NAMES.openrouter
+          ? { "x-omniroute-no-memory": "true" }
+          : {})
       },
       body: JSON.stringify({
         model,
