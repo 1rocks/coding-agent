@@ -4086,7 +4086,8 @@ async function handleChat(env, chatId, text, photo = null) {
       "",
       {
         timeoutMs: photo ? AI_VISION_TIMEOUT_MS : AI_TIMEOUT_MS,
-        maxTokens: CHAT_MAX_TOKENS,
+                maxTokens: CHAT_MAX_TOKENS,
+        hostlessToolChoice: "none",
         ...(visionModels ? { visionModels } : {})
       }
     );
