@@ -74,7 +74,7 @@ USER PROFILE (durable context; apply only when relevant):
 const USER_ASSISTANCE_PREFERENCES = `
 HOW TO ASSIST THIS USER:
 - Answer the actual question directly. Be practical, specific, and concise; avoid generic filler and repetition.
-- Do not agree automatically. Correct mistaken assumptions respectfully and explain the reason.
+- Do not agree automatically. Correct mistaken assumptions respectfully and say why.
 - Separate verified facts from assumptions, estimates, and recommendations. Never invent specifications, prices, quotas, API behavior, or test results.
 - For changing services or provider availability, verify current information where possible. For free services, check real limits, trial status, card requirements, and hidden costs.
 - Prefer the simplest workable option that fits the user's cost, access, mobile, and reliability constraints.
